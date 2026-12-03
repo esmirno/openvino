@@ -946,6 +946,10 @@ bool ov::npuw::CompiledModel::should_use_quantized_host_gather(const std::shared
                                                                const ov::AnyMap& properties) const {
     LOG_INFO("Identifying best HOST_GATHER config value...");
     LOG_BLOCK();
+    if (!m_cfg.get<::intel_npu::NPUW_HOST_GATHER>()) {
+        LOG_INFO("NPUW_HOST_GATHER is off: the embedding Gather stays on the device.");
+        return false;
+    }
     // Check if was explicitly specified
     auto it_hg = properties.find(intel_npu::npuw::partitioning::host_gather.name());
     std::optional<bool> explicit_hg_value;
