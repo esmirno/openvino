@@ -1003,4 +1003,80 @@ INSTANTIATE_TEST_SUITE_P(V1_Asymmetric_i8_Range,
                                                         float_to_token(info.param.last));
                          });
 
+// ============================================================================
+// Fused DynamicQuantize op (NPUW_LLM_KV_CACHE_COMPRESSION ...:FUSED_OP): the op is not decomposed, so
+// the quantize model runs the op itself. With the reference evaluate() this checks the op contract
+// x' = (q - zp) * scale that the NPUW dequantization relies on; with OV_DQ_TEST_DEVICE=NPU it checks the
+// compiler kernel against the same contract.
+// ============================================================================
+std::shared_ptr<Model> build_fused_quantize_model(const Shape& shape, const DQTestParams& p) {
+    auto input = std::make_shared<op::v0::Parameter>(element::f16, shape);
+    auto cvt_f32 = std::make_shared<op::v0::Convert>(input, element::f32);
+    auto config = make_dq_config(shape, p);
+    config.group_sizes.back() = std::numeric_limits<uint64_t>::max();
+    auto dq = std::make_shared<op::internal::DynamicQuantize>(cvt_f32, config);
+    ResultVector results;
+    for (const auto& out : dq->outputs()) {
+        results.push_back(std::make_shared<op::v0::Result>(out));
+    }
+    return std::make_shared<Model>(results, ParameterVector{input}, "fused_quantize");
+}
+
+class DynamicQuantizeFusedOpTest : public DynamicQuantizeAccuracyTest {
+protected:
+    void SetUp() override {
+        const auto& p = GetParam();
+        quant_model = build_fused_quantize_model(p.shape, p);
+        dequant_model = build_dequantize_model(p.shape, p);
+        count = shape_size(p.shape);
+        data = generate_uniform_data(count, p.uniform_min, p.uniform_max, p.seed);
+    }
+    std::shared_ptr<Model> quant_model, dequant_model;
+    std::vector<float> data;
+    size_t count = 0;
+};
+
+TEST_P(DynamicQuantizeFusedOpTest, ReferenceRoundtripAccuracy) {
+    for (const auto& op : quant_model->get_ordered_ops()) {
+        if (ov::is_type<op::internal::DynamicQuantize>(op)) {
+            ASSERT_TRUE(op->has_evaluate());
+        }
+    }
+    auto metrics = evaluate_split_roundtrip(quant_model, dequant_model, data.data(), count);
+    SCOPED_TRACE("reference metrics: " + format_metrics(metrics));
+    EXPECT_LT(metrics.rel_l2_norm, GetParam().threshold);
+}
+
+TEST_P(DynamicQuantizeFusedOpTest, DeviceRoundtripAccuracy) {
+    const std::string device = get_test_device();
+    if (device.empty()) {
+        GTEST_SKIP() << "OV_DQ_TEST_DEVICE not set -- skipping device inference test";
+    }
+    AccuracyMetrics metrics;
+    try {
+        metrics = evaluate_split_roundtrip_on_device(quant_model, dequant_model, device, data.data(), count);
+    } catch (const std::exception& e) {
+        GTEST_SKIP() << "Device '" << device << "' is not available: " << e.what();
+    }
+    SCOPED_TRACE(device + " metrics: " + format_metrics(metrics));
+    EXPECT_LT(metrics.rel_l2_norm, GetParam().threshold);
+}
+
+static std::vector<DQTestParams> make_fused_op_cases() {
+    std::vector<DQTestParams> cases;
+    // HandcraftedSymmetricI8 -> i8, OnnxDynamicQuantizeLinear -> u8, both asymmetric
+    for (const auto mode : {DQMode::HandcraftedSymmetricI8, DQMode::OnnxDynamicQuantizeLinear}) {
+        cases.push_back(make_uniform(mode, {1, 8, 64, 128}, -1.0f, 1.0f, 42));
+        cases.push_back(make_uniform(mode, {1, 8, 64, 128}, -10.0f, 3.0f, 77));
+        cases.push_back(make_uniform(mode, {1, 8, 64, 128}, 0.5f, 5.0f, 999));
+        cases.push_back(make_uniform(mode, {1, 8, 64, 128}, -5.0f, -0.5f, 99));
+    }
+    return cases;
+}
+
+INSTANTIATE_TEST_SUITE_P(FusedOp,
+                         DynamicQuantizeFusedOpTest,
+                         ::testing::ValuesIn(make_fused_op_cases()),
+                         get_test_case_name);
+
 }  // namespace

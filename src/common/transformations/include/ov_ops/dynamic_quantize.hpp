@@ -59,6 +59,9 @@ public:
 
     bool visit_attributes(AttributeVisitor& visitor) override;
 
+    bool has_evaluate() const override;
+    bool evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const override;
+
     const Attributes& get_attrs() const {
         return m_attrs;
     }
