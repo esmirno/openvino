@@ -1377,11 +1377,17 @@ DQLiftGatherSymGQ::DQLiftGatherSymGQ() {
     register_matcher(std::make_shared<opp::Matcher>(gather, "DQGatherSymGQ"), std::move(callback));
 }
 
-ConvertDQVocab::ConvertDQVocab(Context::Ref ctx) {
+ConvertDQVocab::ConvertDQVocab(Context::Ref ctx, bool with_gather) {
     const auto weight = opp::wrap_type<ov::op::v0::Parameter>(opp::type_matches(ov::element::u8));
     const auto zerop = opp::wrap_type<ov::op::v0::Parameter>(opp::type_matches(ov::element::u8));
-    const auto weight_convert = opp::wrap_type<ov::op::v0::Convert>({weight});
-    const auto zerop_convert = opp::wrap_type<ov::op::v0::Convert>({zerop});
+    // The embedding Gather lifted by DQLiftGatherAsymCW (gather on the device) selects rows before the
+    // Convert. A row selection does not depend on the values, so the shift can still go to the source.
+    const auto weight_gather =
+        opp::optional<ov::op::v8::Gather>({weight->output(0), opp::any_input(), opp::any_input()});
+    const auto zerop_gather =
+        opp::optional<ov::op::v8::Gather>({zerop->output(0), opp::any_input(), opp::any_input()});
+    const auto weight_convert = opp::wrap_type<ov::op::v0::Convert>({weight_gather});
+    const auto zerop_convert = opp::wrap_type<ov::op::v0::Convert>({zerop_gather});
     const auto weight_shift = opp::wrap_type<ov::op::v1::Subtract>({weight_convert, opp::any_input()}, is_subtract_128);
     const auto zerop_shift = opp::wrap_type<ov::op::v1::Subtract>({zerop_convert, opp::any_input()}, is_subtract_128);
     const auto dequantized = opp::wrap_type<ov::op::v1::Subtract>({weight_shift, zerop_shift});
@@ -1394,16 +1400,27 @@ ConvertDQVocab::ConvertDQVocab(Context::Ref ctx) {
                 return false;
             }
         }
+        if (values.count(weight_gather) != values.count(zerop_gather) ||
+            (values.count(weight_gather) != 0 && !with_gather)) {
+            return false;
+        }
 
         for (const auto& shift : {weight_shift, zerop_shift}) {
             const auto matched_shift = values.at(shift).get_node_shared_ptr();
             const auto convert = matched_shift->input_value(0).get_node_shared_ptr();
-            const auto source = ov::as_type_ptr<ov::op::v0::Parameter>(convert->input_value(0).get_node_shared_ptr());
+            auto reader = convert;
+            if (ov::is_type<ov::op::v8::Gather>(convert->input_value(0).get_node_shared_ptr())) {
+                reader = convert->input_value(0).get_node_shared_ptr();
+            }
+            const auto source = ov::as_type_ptr<ov::op::v0::Parameter>(reader->input_value(0).get_node_shared_ptr());
             OPENVINO_ASSERT(source, "ConvertDQVocab source must be a parameter");
             auto shifted = ctx.get().subtract_128(source);
-            // after this we have: i8 derived Parameter -> Convert -> Subtract(128) -> outer Subtract
-            convert->input(0).replace_source_output(shifted);
-            // after this we have: i8 derived Parameter -> Convert -> outer Subtract
+            // after this we have: i8 derived Parameter -> [Gather] -> Convert -> Subtract(128) -> outer Subtract
+            reader->input(0).replace_source_output(shifted);
+            if (reader != convert) {
+                reader->validate_and_infer_types();
+            }
+            // after this we have: i8 derived Parameter -> [Gather] -> Convert -> outer Subtract
             ov::replace_node(matched_shift, convert);
         }
         return true;

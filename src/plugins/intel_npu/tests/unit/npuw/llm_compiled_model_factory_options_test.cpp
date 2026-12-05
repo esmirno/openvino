@@ -1441,11 +1441,12 @@ TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedIfOneStage
     EXPECT_EQ(shifts.generate, 0u);
 }
 
-TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedWithoutHostGather) {
+// The embedding Gather on the device also reads the closure, so the vocabulary is still shared.
+TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsUsedWithoutHostGather) {
     const auto shifts = compile_llm({{"NPUW_HOST_GATHER", "NO"}});
-    EXPECT_EQ(shifts.lm_head, 0u);
-    EXPECT_EQ(shifts.prefill, 0u);
-    EXPECT_EQ(shifts.generate, 0u);
+    EXPECT_EQ(shifts.lm_head, 2u);
+    EXPECT_EQ(shifts.prefill, 2u);
+    EXPECT_EQ(shifts.generate, 2u);
 }
 
 TEST_F(LLMCompiledModelSharedVocabularyTest, SharedVocabularyIsNotUsedWithOldCompiler) {

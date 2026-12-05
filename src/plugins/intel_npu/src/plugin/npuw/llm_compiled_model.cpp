@@ -341,26 +341,27 @@ std::map<std::string, std::string> any_copy(const ov::AnyMap& params) {
 }
 
 // Partitioning turns the Sub128 shifts of a shared vocabulary into one i8 closure only in function
-// subgraphs that go through Partitioner::optimize(): NPUW_FOLD and NPUW_FUNCALL_FOR_ALL, with
-// NPUW_HOST_GATHER on. NPUW_CWAI is not enough: it is used only without NPUW_FOLD, and its pipeline does not
-// run optimize(), so the shifts would stay in the function body. Without a closure the shifts reach the
-// compiler as they are: no memory is saved, and the LM head becomes several times slower.
+// subgraphs that go through Partitioner::optimize(): NPUW_FOLD and NPUW_FUNCALL_FOR_ALL. NPUW_CWAI is not
+// enough: it is used only without NPUW_FOLD, and its pipeline does not run optimize(), so the shifts would
+// stay in the function body. Without a closure the shifts reach the compiler as they are: no memory is saved,
+// and the LM head becomes several times slower.
 // The options are read with the option set of the stage itself, to get the same defaults and values.
-bool vocab_is_closure(const ov::AnyMap& stage_config) {
+template <typename Opt>
+typename Opt::ValueType stage_option(const ov::AnyMap& stage_config) {
     ov::AnyMap selected;
-    for (const auto key : {::intel_npu::NPUW_FOLD::key(),
-                           ::intel_npu::NPUW_FUNCALL_FOR_ALL::key(),
-                           ::intel_npu::NPUW_HOST_GATHER::key()}) {
-        if (const auto it = stage_config.find(std::string(key)); it != stage_config.end()) {
-            selected.insert(*it);
-        }
+    if (const auto it = stage_config.find(std::string(Opt::key())); it != stage_config.end()) {
+        selected.insert(*it);
     }
     auto options_desc = std::make_shared<::intel_npu::OptionsDesc>();
     ::intel_npu::registerNPUWOptions(*options_desc);
     ::intel_npu::Config stage_cfg(options_desc);
     stage_cfg.update(any_copy(selected));
-    return stage_cfg.get<::intel_npu::NPUW_FOLD>() && stage_cfg.get<::intel_npu::NPUW_FUNCALL_FOR_ALL>() &&
-           stage_cfg.get<::intel_npu::NPUW_HOST_GATHER>();
+    return stage_cfg.get<Opt>();
+}
+
+bool vocab_is_closure(const ov::AnyMap& stage_config) {
+    return stage_option<::intel_npu::NPUW_FOLD>(stage_config) &&
+           stage_option<::intel_npu::NPUW_FUNCALL_FOR_ALL>(stage_config);
 }
 
 // Detect Gemma-4 E2B/E4B by a consumed "per_layer_inputs" input with nonzero PLE dim.
@@ -1607,6 +1608,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         merge_config_with(lm_head_config, lm_head_config_addition_value);
     }
 
+    bool lm_head_shifted = false;
     if (shared_vocab) {
         // The shared vocabulary makes the LM head dequantize the weights with the zero point and the scale as
         // inputs. Without the compiler zero point decomposition for this case the LM head becomes several times
@@ -1640,8 +1642,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                      << ".");
             m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
         } else if (!vocab_is_closure_in_all_stages) {
-            LOG_INFO("NPUW_LLM_VOCAB_ASYM_SHARED is turned off: it needs NPUW_FOLD, NPUW_FUNCALL_FOR_ALL and "
-                     "NPUW_HOST_GATHER in every stage.");
+            LOG_INFO("NPUW_LLM_VOCAB_ASYM_SHARED is turned off: it needs NPUW_FOLD and NPUW_FUNCALL_FOR_ALL in every "
+                     "stage.");
             m_cfg.update({{"NPUW_LLM_VOCAB_ASYM_SHARED", "NO"}});
         } else {
             std::vector<ov::npuw::Vocab> lm_head_vocabs;
@@ -1649,6 +1651,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                 // Sharing was detected, but the shared vocabulary is not u8 asymmetric (e.g. f16 or i4).
                 LOG_INFO("Shared vocabulary is not asymmetric u8 - graph Sub128 insertion is skipped.");
             } else {
+                lm_head_shifted = true;
                 // The LM head model has its own copy of the dequantization nodes, so the embedding Gather in the
                 // other models is shifted separately: both readers must use the same i8 table to share it.
                 for (const auto& embedding_model : generate_model_variants) {
@@ -1656,6 +1659,18 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                 }
                 ov::npuw::InsertEmbeddingSub128(lm_head_vocabs).run_on_model(prefill_model);
             }
+        }
+    }
+
+    if (lm_head_model && !lm_head_shifted && !stage_option<::intel_npu::NPUW_HOST_GATHER>(lm_head_config) &&
+        vocab_is_closure(lm_head_config)) {
+        // Without the host gather the LM head keeps its u8 asymmetric vocabulary as closures, and the compiler
+        // has no fast path for a u8 MatMul with a runtime zero point (it runs on SHAVE, ~20x slower than i8).
+        // Shift both the weight and the zero point by 128: the result is exact, and the partitioner turns
+        // the shifts into i8 closures.
+        std::vector<ov::npuw::Vocab> lm_head_vocabs;
+        if (ov::npuw::InsertVocabSub128(lm_head_vocabs).run_on_model(lm_head_model)) {
+            LOG_INFO("LM head u8 asymmetric vocabulary is shifted to i8.");
         }
     }
 

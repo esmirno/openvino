@@ -215,7 +215,8 @@ public:
 class ConvertDQVocab : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("npuw::patterns::opt::ConvertDQVocab");
-    explicit ConvertDQVocab(Context::Ref ctx);
+    // with_gather: also match the embedding Gather that stays on the device (no host gather)
+    explicit ConvertDQVocab(Context::Ref ctx, bool with_gather = false);
 };
 
 class DQUnpackDictMatMulCWu : public ov::pass::MatcherPass {

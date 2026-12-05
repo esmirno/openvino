@@ -203,13 +203,27 @@ std::shared_ptr<ov::Model> make_parameter_gather_model(float shift_value) {
     return make_parameter_gather_model(shift_value, shift_value);
 }
 
-std::shared_ptr<ov::Model> make_parameter_vocab_dq_model() {
+std::shared_ptr<ov::Model> make_parameter_vocab_dq_model(bool with_gather = false) {
     auto weights = std::make_shared<ov::opset10::Parameter>(ov::element::u8, ov::Shape{4, 2});
     auto zero_point = std::make_shared<ov::opset10::Parameter>(ov::element::u8, ov::Shape{4, 1});
     auto scale = std::make_shared<ov::opset10::Parameter>(ov::element::f16, ov::Shape{4, 1});
+    ov::ParameterVector params{weights, zero_point, scale};
 
-    auto weight_convert = std::make_shared<ov::opset10::Convert>(weights, ov::element::f16);
-    auto zero_point_convert = std::make_shared<ov::opset10::Convert>(zero_point, ov::element::f16);
+    // The embedding Gather on the device, lifted by DQLiftGatherAsymCW above the dequantization
+    ov::Output<ov::Node> weight_rows = weights;
+    ov::Output<ov::Node> zero_point_rows = zero_point;
+    ov::Output<ov::Node> scale_rows = scale;
+    if (with_gather) {
+        auto ids = std::make_shared<ov::opset10::Parameter>(ov::element::i32, ov::Shape{1, 3});
+        auto axis = ov::opset10::Constant::create(ov::element::i32, ov::Shape{}, {0});
+        weight_rows = std::make_shared<ov::opset10::Gather>(weights, ids, axis);
+        zero_point_rows = std::make_shared<ov::opset10::Gather>(zero_point, ids, axis);
+        scale_rows = std::make_shared<ov::opset10::Gather>(scale, ids, axis);
+        params.push_back(ids);
+    }
+
+    auto weight_convert = std::make_shared<ov::opset10::Convert>(weight_rows, ov::element::f16);
+    auto zero_point_convert = std::make_shared<ov::opset10::Convert>(zero_point_rows, ov::element::f16);
     auto shift = ov::opset10::Constant::create(ov::element::f16, ov::Shape{}, {128.0f});
     auto shifted_weight = std::make_shared<ov::opset10::Subtract>(weight_convert, shift);
     auto shifted_zero_point = std::make_shared<ov::opset10::Subtract>(zero_point_convert, shift);
@@ -217,9 +231,9 @@ std::shared_ptr<ov::Model> make_parameter_vocab_dq_model() {
     shifted_zero_point->get_rt_info()[ov::npuw::NPUW_SUB128_SHIFT_RT_INFO] = true;
 
     auto dequantized = std::make_shared<ov::opset10::Subtract>(shifted_weight, shifted_zero_point);
-    auto scaled = std::make_shared<ov::opset10::Multiply>(dequantized, scale);
+    auto scaled = std::make_shared<ov::opset10::Multiply>(dequantized, scale_rows);
     auto result = std::make_shared<ov::opset10::Result>(scaled);
-    return std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{weights, zero_point, scale});
+    return std::make_shared<ov::Model>(ov::ResultVector{result}, params);
 }
 
 bool run_host_gather(const std::shared_ptr<ov::Model>& model, ov::npuw::patterns::opt::Context& context) {
@@ -888,6 +902,36 @@ TEST(ConvertDQVocabTest, ReplacesMarkedShiftsWithLazySources) {
     EXPECT_EQ(reachable_i8_parameter_count, 2u);
 
     EXPECT_EQ(count_sub128_shifts(model), 0u);
+}
+
+// Without the host gather the embedding Gather stays on the device: the shift goes through it to the source,
+// so that the embedding reads the same i8 closure as the LM head. With the host gather this form is left alone.
+TEST(ConvertDQVocabTest, ReplacesMarkedShiftsThroughDeviceGather) {
+    for (const bool with_gather : {false, true}) {
+        const auto model = make_parameter_vocab_dq_model(true);
+        ov::npuw::patterns::opt::Context context(model, 0);
+
+        ov::pass::GraphRewrite rewrite;
+        rewrite.add_matcher<ov::npuw::patterns::opt::ConvertDQVocab>(std::ref(context), with_gather);
+        rewrite.run_on_model(model);
+
+        if (!with_gather) {
+            EXPECT_TRUE(context.closures_to_subtract_128.empty());
+            EXPECT_EQ(count_sub128_shifts(model), 2u);
+            continue;
+        }
+        ASSERT_EQ(context.closures_to_subtract_128.size(), 2u);
+        EXPECT_EQ(count_sub128_shifts(model), 0u);
+        for (const auto& node : model->get_ordered_ops()) {
+            if (const auto gather = ov::as_type_ptr<ov::op::v8::Gather>(node)) {
+                const auto source = gather->input_value(0).get_node_shared_ptr();
+                if (source->get_element_type() != ov::element::f16) {
+                    EXPECT_EQ(source->get_element_type(), ov::element::i8);
+                    EXPECT_EQ(gather->get_output_element_type(0), ov::element::i8);
+                }
+            }
+        }
+    }
 }
 
 class InsertVocabSub128PrePostProcessingTest : public ::testing::TestWithParam<bool> {
