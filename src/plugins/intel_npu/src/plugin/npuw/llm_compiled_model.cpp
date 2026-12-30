@@ -206,8 +206,10 @@ void assign_model_sharing_context_for_bank(
     config[ov::internal::model_sharing_context.name()] = shared_ctxs[bank_name];
 }
 
-ov::AnyMap get_default_prefill_config(const std::shared_ptr<ov::Model>& model, const std::optional<NPUDesc>& npudesc) {
-    auto config = get_default_common_config(npudesc);
+ov::AnyMap get_default_prefill_config(const std::shared_ptr<ov::Model>& model,
+                                      const std::optional<NPUDesc>& npudesc,
+                                      bool arch_tuning) {
+    auto config = get_default_common_config(npudesc, arch_tuning);
     // Specify NPUW DQ if Compiler DQ is not enabled
     if (!npudesc.has_value() || !npudesc->compiler_dq) {
         if (is_cw_compressed(model)) {
@@ -220,8 +222,9 @@ ov::AnyMap get_default_prefill_config(const std::shared_ptr<ov::Model>& model, c
 }
 
 ov::AnyMap get_default_generate_config(const std::optional<NPUDesc>& npudesc,
-                                       const ::intel_npu::npuw::llm::GenerateHint hint) {
-    auto config = get_default_common_config(npudesc);
+                                       const ::intel_npu::npuw::llm::GenerateHint hint,
+                                       bool arch_tuning) {
+    auto config = get_default_common_config(npudesc, arch_tuning);
     if (hint == ::intel_npu::npuw::llm::GenerateHint::BEST_PERF) {
         config.emplace("NPUW_ONLINE_PIPELINE", "NONE");
     }
@@ -238,8 +241,8 @@ ov::AnyMap get_default_generate_config(const std::optional<NPUDesc>& npudesc,
     return config;
 }
 
-ov::AnyMap get_default_lm_head_config(const std::optional<NPUDesc>& npudesc) {
-    auto config = get_default_common_config(npudesc);
+ov::AnyMap get_default_lm_head_config(const std::optional<NPUDesc>& npudesc, bool arch_tuning) {
+    auto config = get_default_common_config(npudesc, arch_tuning);
     config.erase("NPUW_SLICE_OUT");
     config.erase("NPUW_FUNCALL_ASYNC");
     config.emplace("NPUW_ONLINE_PIPELINE", "NONE");
@@ -1269,8 +1272,9 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         user_compilation_mode_params = it->second.as<std::string>();
     }
 
+    const bool arch_tuning = m_cfg.get<::intel_npu::NPUW_LLM_ARCH_TUNING>();
     auto prefill_config =
-        prefill_config_opt.value_or(get_default_prefill_config(prefill_model, npudesc)).as<ov::AnyMap>();
+        prefill_config_opt.value_or(get_default_prefill_config(prefill_model, npudesc, arch_tuning)).as<ov::AnyMap>();
 
     if (prefill_attn_hfa) {
         // Enable the mask-skipping optimization by default; the actual per-layer
@@ -1289,7 +1293,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     }
     const ::intel_npu::npuw::llm::GenerateHint generate_hint = m_cfg.get<::intel_npu::NPUW_LLM_GENERATE_HINT>();
     auto generate_config =
-        generate_config_opt.value_or(get_default_generate_config(npudesc, generate_hint)).as<ov::AnyMap>();
+        generate_config_opt.value_or(get_default_generate_config(npudesc, generate_hint, arch_tuning)).as<ov::AnyMap>();
 
     const std::optional<std::string> default_compilation_mode_params =
         [&prefill_config]() -> std::optional<std::string> {
@@ -1570,7 +1574,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
     ov::AnyMap lm_head_config;
     if (lm_head_model) {
-        lm_head_config = get_default_lm_head_config(npudesc);
+        lm_head_config = get_default_lm_head_config(npudesc, m_cfg.get<::intel_npu::NPUW_LLM_ARCH_TUNING>());
         merge_config_with(lm_head_config, other_props);
         auto lm_head_config_addition_value = lm_head_config_addition.value_or(ov::AnyMap{}).as<ov::AnyMap>();
         merge_config_with(lm_head_config, lm_head_config_addition_value);
@@ -2273,6 +2277,7 @@ void ov::npuw::LLMCompiledModel::implement_properties() {
                           BIND(npuw::llm::max_prompt_len, NPUW_LLM_MAX_PROMPT_LEN, get),
                           BIND(npuw::llm::min_response_len, NPUW_LLM_MIN_RESPONSE_LEN, get),
                           BIND(npuw::llm::optimize_v_tensors, NPUW_LLM_OPTIMIZE_V_TENSORS, get),
+                          BIND(npuw::llm::arch_tuning, NPUW_LLM_ARCH_TUNING, get),
                           BIND(npuw::llm::optimize_lincache_layout, NPUW_LLM_OPTIMIZE_LINCACHE_LAYOUT, get),
                           BIND(npuw::llm::optimize_fp8, NPUW_LLM_OPTIMIZE_FP8, get),
                           BIND(npuw::llm::cache_rope, NPUW_LLM_CACHE_ROPE, get),

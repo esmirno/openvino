@@ -214,7 +214,7 @@ ov::AnyMap get_baseline_common_config(const std::optional<ov::npuw::util::NPUDes
 }
 }  // namespace
 
-ov::AnyMap ov::npuw::util::get_default_common_config(const std::optional<NPUDesc>& npudesc) {
+ov::AnyMap ov::npuw::util::get_default_common_config(const std::optional<NPUDesc>& npudesc, bool arch_tuning) {
     // FIXME: add `if_model_contain_slice()` condition for `SLICE_OUT` option.
     auto config = get_baseline_common_config(npudesc);
     const char* npu_l0 = std::getenv("DISABLE_OPENVINO_GENAI_NPU_L0");
@@ -223,8 +223,8 @@ ov::AnyMap ov::npuw::util::get_default_common_config(const std::optional<NPUDesc
     } else {
         config.emplace("NPUW_FUNCALL_FOR_ALL", "YES");
     }
-    auto set_max_tiles_based_on_arch = [&config, &npudesc]() {
-        if (!npudesc.has_value()) {
+    auto set_max_tiles_based_on_arch = [&config, &npudesc, arch_tuning]() {
+        if (!npudesc.has_value() || !arch_tuning) {
             return;
         }
         LOG_DEBUG("NPU architecture detected: " << npudesc->arch << ", max tiles: " << npudesc->max_tiles

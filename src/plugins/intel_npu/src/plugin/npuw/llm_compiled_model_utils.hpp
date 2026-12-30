@@ -77,7 +77,8 @@ std::optional<NPUDesc> extract_npu_descriptor(const std::shared_ptr<const ov::IP
                                               const ov::AnyMap& config);
 
 // The NPU defaults every NPUW LLM submodel config starts from.
-ov::AnyMap get_default_common_config(const std::optional<NPUDesc>& npudesc);
+// arch_tuning = false skips the per-architecture NPU_TILES and compilation mode params.
+ov::AnyMap get_default_common_config(const std::optional<NPUDesc>& npudesc, bool arch_tuning = true);
 
 // clang-format off
 }  // namespace ov
